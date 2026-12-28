@@ -58,6 +58,8 @@ import type { ScopeChallengeHandler } from './scopeChallenge';
 import { supportsScopeChallengeResolver } from './scopeChallenge';
 import type { ServerOptions } from './server';
 import { Server } from './server';
+import type { ToolErrorHandler, ToolErrorStage } from './toolError';
+import { resolveToolErrorResult } from './toolError';
 
 // Counts array elements and object members in `value`, stopping once the running total passes `max`.
 function toolInputElementCount(value: unknown, max: number): number {
@@ -121,6 +123,24 @@ export type McpServerOptions = ServerOptions & {
      * A number of at least 1; unset or `Infinity` means no limit.
      */
     maxToolInputElements?: number;
+
+    /**
+     * When `true`, sanitizes unexpected tool execution and output-schema validation
+     * errors to `'Internal error'`. Only explicit {@linkcode ToolError} instances and
+     * client-side `'input_validation'` errors retain their message.
+     *
+     * Defaults to `false` for backward compatibility.
+     *
+     * @default false
+     */
+    sanitizeToolErrors?: boolean;
+
+    /**
+     * Called when a `tools/call` invocation fails during input validation, handler
+     * execution, or output validation, before `tools/call` middleware receives the
+     * resulting `CallToolResult`. Fails closed to `'Internal error'` if the hook throws.
+     */
+    onToolError?: ToolErrorHandler;
 };
 
 /**
@@ -143,6 +163,8 @@ export class McpServer {
     public readonly server: Server;
 
     private readonly _maxToolInputElements: number | undefined;
+    private readonly _sanitizeToolErrors: boolean;
+    private readonly _onToolError: ToolErrorHandler | undefined;
 
     private _registeredResources: { [uri: string]: RegisteredResource } = {};
     private _registeredResourceTemplates: {
@@ -182,6 +204,8 @@ export class McpServer {
         // Extensions are set up at the end of the constructor, where this McpServer exists to hand to them.
         this.server = new Server(serverInfo, options);
         this._maxToolInputElements = resolveMaxToolInputElements(options?.maxToolInputElements);
+        this._sanitizeToolErrors = options?.sanitizeToolErrors ?? false;
+        this._onToolError = options?.onToolError;
 
         // Per the MCP spec, a server that declares a primitive capability MUST respond to its
         // list method (potentially with an empty result) rather than "Method not found" — even
@@ -338,9 +362,12 @@ export class McpServer {
                 throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Tool ${request.params.name} disabled`);
             }
 
+            let stage: ToolErrorStage = 'input_validation';
             try {
                 const args = await this.validateToolInput(tool, request.params.arguments, request.params.name);
+                stage = 'execution';
                 const result = await this.executeToolHandler(tool, args, ctx);
+                stage = 'output_validation';
                 await this.validateToolOutput(tool, result, request.params.name);
                 if (isInputRequiredResult(result)) return result;
                 const completed = withStructuredContentText(result);
@@ -364,7 +391,19 @@ export class McpServer {
                 ) {
                     throw error;
                 }
-                return this.createToolError(error instanceof Error ? error.message : String(error));
+                return await resolveToolErrorResult({
+                    handler: this._onToolError,
+                    context: {
+                        error,
+                        toolName: request.params.name,
+                        args: request.params.arguments,
+                        ctx,
+                        stage
+                    },
+                    sanitize: this._sanitizeToolErrors,
+                    createToolError: message => this.createToolError(message),
+                    logger: instanceLogger(this)
+                });
             }
         });
 
